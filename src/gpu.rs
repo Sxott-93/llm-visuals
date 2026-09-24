@@ -475,25 +475,27 @@ impl GpuBackend {
     /// Detect all available GPU backends and return them in priority order.
     pub fn detect(nvml: Option<Arc<NvmlSession>>) -> Self {
         let mut kinds: Vec<GpuBackendKind> = Vec::new();
+        let mut nvml_ok = false;
 
         // NVML (highest priority — fastest and most data-rich).
         if let Some(session) = nvml {
             if session.collect_stats().is_ok_and(|gpus| !gpus.is_empty()) {
                 kinds.push(GpuBackendKind::Nvml(session));
+                nvml_ok = true;
             }
         }
 
-        // nvidia-smi CLI fallback.
-        if GpuMonitor::collect_nvidia().is_ok_and(|gpus| !gpus.is_empty()) {
+        // nvidia-smi CLI fallback — only when NVML did not succeed.
+        if !nvml_ok && GpuMonitor::collect_nvidia().is_ok_and(|gpus| !gpus.is_empty()) {
             kinds.push(GpuBackendKind::NvidiaSmi);
         }
 
-        // Intel XPU.
+        // Intel XPU (always check — different vendor).
         if GpuMonitor::collect_xpu().is_ok_and(|gpus| !gpus.is_empty()) {
             kinds.push(GpuBackendKind::Xpu);
         }
 
-        // AMD.
+        // AMD (always check — different vendor).
         let devices = amd_devices();
         if !devices.is_empty() {
             kinds.push(GpuBackendKind::Amd(devices));
