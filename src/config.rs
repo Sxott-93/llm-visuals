@@ -100,8 +100,8 @@ pub struct Args {
     #[arg(long, default_value = "all")]
     pub gpu: String,
 
-    /// Exclude integrated / non-PCIe GPUs from the display
-    #[arg(long)]
+    /// Exclude integrated / non-PCIe GPUs from the display (default: on)
+    #[arg(long, default_value_t = true)]
     pub no_integrated: bool,
 
     /// Force nvidia-smi CLI fallback instead of native in-process NVML driver telemetry
