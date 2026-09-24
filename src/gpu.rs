@@ -267,13 +267,26 @@ impl GpuMonitor {
 
     /// Run the monitor loop, sending updated stats to the channel.
     /// `filter` empty means all GPUs; otherwise only matching `index` values.
-    pub async fn run(self, tx: tokio::sync::mpsc::Sender<GpuSample>, filter: Vec<usize>) {
+    pub async fn run(
+        self,
+        tx: tokio::sync::mpsc::Sender<GpuSample>,
+        filter: Vec<usize>,
+        no_integrated: bool,
+    ) {
         let mut interval = time::interval(self.interval);
         loop {
             interval.tick().await;
             let backend = Arc::clone(&self.backend);
             let sample = match tokio::task::spawn_blocking(move || backend.collect()).await {
-                Ok(Ok(stats)) => Ok(filter_gpus(stats, &filter)),
+                Ok(Ok(stats)) => {
+                    let stats = filter_gpus(stats, &filter);
+                    let stats = if no_integrated {
+                        filter_integrated(stats)
+                    } else {
+                        stats
+                    };
+                    Ok(stats)
+                }
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(format!("GPU telemetry task failed: {e}")),
             };
@@ -855,6 +868,15 @@ pub fn filter_gpus(stats: Vec<GpuStats>, filter: &[usize]) -> Vec<GpuStats> {
             .filter(|g| filter.contains(&(g.index as usize)))
             .collect()
     }
+}
+
+/// Exclude integrated / non-PCIe GPUs (pcie_gen=0 and pcie_width=0).
+/// These share system memory and are not compute-capable for LLM inference.
+pub fn filter_integrated(stats: Vec<GpuStats>) -> Vec<GpuStats> {
+    stats
+        .into_iter()
+        .filter(|g| g.pcie_gen > 0 || g.pcie_width > 0)
+        .collect()
 }
 
 fn next_f(seed: &mut u64) -> f32 {
