@@ -235,6 +235,34 @@ fn xpu_hwmon_temp(hwmon: &Path) -> Option<f32> {
     max_temp
 }
 
+/// Read power (watts) from xe hwmon by sampling energy2 (pkg) twice.
+/// Energy counters are in microjoules; power = delta_energy / delta_time.
+fn xpu_power_from_hwmon(hwmon: &Path) -> Option<f32> {
+    let read_energy = |path: &Path| {
+        let val = read_trimmed(path)?.parse::<u64>().ok()?;
+        Some(val)
+    };
+    let path = hwmon.join("energy2_input");
+    let (e1, t1) = (read_energy(&path)?, Instant::now());
+    // Small delay so the kernel counter advances measurably.
+    std::thread::sleep(Duration::from_millis(200));
+    let (e2, t2) = (read_energy(&path)?, Instant::now());
+    let dt_s = (t2 - t1).as_secs_f64();
+    if dt_s <= 0.0 {
+        return None;
+    }
+    // microjoules / (seconds * 1_000_000) = watts
+    let watts = (e2 as f64 - e1 as f64) / (dt_s * 1_000_000.0);
+    Some(watts.max(0.0) as f32)
+}
+
+/// Read power limit (max watts) from xe hwmon power1_cap.
+/// power1_cap is in microwatts.
+fn xpu_power_max_from_hwmon(hwmon: &Path) -> Option<f32> {
+    let microwatts = read_trimmed(hwmon.join("power1_cap"))?.parse::<u64>().ok()?;
+    Some(microwatts as f32 / 1_000_000.0)
+}
+
 /// Convert /dev/dri/cardN to /sys/class/drm/cardN.
 fn drm_to_sysfs(drm_device: &str) -> String {
     // /dev/dri/card0 → /sys/class/drm/card0
@@ -335,10 +363,12 @@ impl GpuMonitor {
             let metrics = parse_xpu_stats(&String::from_utf8_lossy(&stats_json.stdout))
                 .ok_or_else(|| format!("xpu-smi stats returned invalid JSON for device {}", dev.id))?;
 
-            // 3. Read hwmon for fan + temperature.
+            // 3. Read hwmon for fan + temperature + power.
             let hwmon = xpu_hwmon_for_bdf(&dev.pci_bdf);
             let fan_rpm = fan_map.get(idx).copied();
             let temperature = hwmon.as_ref().map(|h| xpu_hwmon_temp(h.as_ref())).flatten();
+            let power_watts = hwmon.as_ref().and_then(|h| xpu_power_from_hwmon(h.as_ref()));
+            let power_max_watts = hwmon.as_ref().and_then(|h| xpu_power_max_from_hwmon(h.as_ref()));
 
             // 4. PCIe from sysfs.
             let (pcie_gen, pcie_width) = xpu_pcie_info(&dev.drm_device);
@@ -370,8 +400,8 @@ impl GpuMonitor {
                 mem_total_mb: mem_total,
                 mem_used_mb,
                 mem_free_mb,
-                power_watts: 0.0, // not available from xpu-smi
-                power_max_watts: 0.0,
+                power_watts: power_watts.unwrap_or(0.0),
+                power_max_watts: power_max_watts.unwrap_or(0.0),
                 temperature,
                 clock_sm_mhz: metrics.gpu_freq_mhz,
                 clock_sm_max_mhz: metrics.gpu_freq_mhz, // no max from xpu-smi
