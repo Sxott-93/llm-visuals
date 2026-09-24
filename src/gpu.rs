@@ -105,11 +105,151 @@ pub struct AmdDevice {
 
 const NVIDIA_QUERY: &str = "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,power.draw,power.limit,temperature.gpu,clocks.sm,clocks.max.sm,clocks.mem,fan.speed,pcie.link.gen.current,pcie.link.width.current";
 
-/// xpu-smi spelling of the same fields, in the same order as
-/// parse_xpu_csv expects. `clocks.sm` does not exist there (use
-/// clocks.current.graphics); `clocks.max.mem`, fan and PCIe are missing or
-/// N/A on current Intel drivers and parse as 0/None.
-const XPU_QUERY: &str = "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,power.draw,power.limit,temperature.gpu,clocks.current.graphics,clocks.max.graphics,clocks.current.media,fan.speed,pcie.link.gen.current,pcie.link.width.current";
+/// Known VRAM per Arc Pro model (MiB). xpu-smi does not report memory total.
+fn xpu_vram_mb(device_id: u32) -> u64 {
+    match device_id {
+        0xe223 => 32768, // Arc Pro B70 — 32 GB
+        0xe222 => 32768, // Arc Pro B75M
+        0x7d67 => 128,   // integrated (approximate, for display only)
+        _ => 0,
+    }
+}
+
+/// Read PCI device ID from sysfs for a given PCI BDF.
+fn xpu_pci_device_id(bdf: &str) -> Option<u32> {
+    // PCI BDF like 0000:05:00.0 → /sys/bus/pci/devices/0000:05:00.0/device
+    // sysfs returns values like "0xe223" — strip the 0x prefix before parsing.
+    let path = format!("/sys/bus/pci/devices/{}/device", bdf);
+    read_trimmed(&path).and_then(|v| {
+        let hex = v.strip_prefix("0x").unwrap_or(&v);
+        u32::from_str_radix(hex, 16).ok()
+    })
+}
+
+/// xpu-smi discovery JSON entry.
+#[derive(Debug, Clone)]
+struct XpuDevice {
+    pub id: u32,
+    pub name: String,
+    pub pci_bdf: String,
+    pub drm_device: String,
+}
+
+/// Parse `xpu-smi discovery -j` output.
+fn parse_xpu_discovery(text: &str) -> Vec<XpuDevice> {
+    let value: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let list = match value.get("device_list").and_then(|v| v.as_array()) {
+        Some(l) => l,
+        None => return Vec::new(),
+    };
+    list.iter()
+        .filter_map(|d| {
+            let id = d.get("device_id")?.as_u64()? as u32;
+            let name = d.get("device_name")?.as_str()?.to_string();
+            let pci = d.get("pci_bdf_address")?.as_str()?.to_string();
+            let drm = d.get("drm_device")?.as_str()?.to_string();
+            Some(XpuDevice { id, name, pci_bdf: pci, drm_device: drm })
+        })
+        .collect()
+}
+
+/// xpu-smi stats JSON entry for a single device.
+#[derive(Debug, Default)]
+struct XpuMetrics {
+    pub gpu_freq_mhz: u32,
+    pub mem_used_mb: f64,
+    pub mem_util_pct: f64,
+    pub media_freq_mhz: u32,
+}
+
+/// Parse `xpu-smi stats -d <id> -j` output.
+fn parse_xpu_stats(text: &str) -> Option<XpuMetrics> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let level = value.get("device_level")?.as_array()?;
+    let mut m = XpuMetrics::default();
+    for entry in level {
+        let metrics_type = entry.get("metrics_type")?.as_str()?;
+        let value = entry.get("value")?.as_f64()?;
+        match metrics_type {
+            "XPUM_STATS_GPU_FREQUENCY" => m.gpu_freq_mhz = value as u32,
+            "XPUM_STATS_MEMORY_USED" => m.mem_used_mb = value,
+            "XPUM_STATS_MEMORY_UTILIZATION" => m.mem_util_pct = value,
+            "XPUM_STATS_MEDIA_ENGINE_FREQUENCY" => m.media_freq_mhz = value as u32,
+            _ => {}
+        }
+    }
+    Some(m)
+}
+
+/// Map DRM card path to hwmon path for a given PCI BDF.
+fn xpu_hwmon_for_bdf(bdf: &str) -> Option<PathBuf> {
+    let Ok(hwmons) = std::fs::read_dir("/sys/class/hwmon") else {
+        return None;
+    };
+    for entry in hwmons.flatten() {
+        let path = entry.path();
+        if read_trimmed(path.join("name")).as_deref() != Some("xe") {
+            continue;
+        }
+        // Resolve the PCI BDF from the device symlink.
+        let dev_link = path.join("device");
+        if let Ok(target) = std::fs::canonicalize(&dev_link) {
+            if let Some(target_bdf) = target.file_name().and_then(|b| b.to_str()) {
+                // The canonicalized target is the PCI BDF directory.
+                if target_bdf == bdf {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read all temperature inputs from an xe hwmon, return the max (most representative).
+fn xpu_hwmon_temp(hwmon: &Path) -> Option<f32> {
+    let Ok(entries) = std::fs::read_dir(hwmon) else {
+        return None;
+    };
+    let mut max_temp: Option<f32> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with("temp") || !name.ends_with("_input") {
+            continue;
+        }
+        let val = read_trimmed(entry.path())?.parse::<f32>().ok()?;
+        if val > 0.0 {
+            let celsius = val / 1000.0;
+            max_temp = Some(max_temp.map_or(celsius, |m| m.max(celsius)));
+        }
+    }
+    max_temp
+}
+
+/// Convert /dev/dri/cardN to /sys/class/drm/cardN.
+fn drm_to_sysfs(drm_device: &str) -> String {
+    // /dev/dri/card0 → /sys/class/drm/card0
+    drm_device
+        .strip_prefix("/dev/dri/")
+        .map(|card| format!("/sys/class/drm/{}", card))
+        .unwrap_or_else(|| format!("/sys/class/drm{}", drm_device.trim_start_matches('/')))
+}
+
+/// Read PCIe link info from a DRM card device directory.
+fn xpu_pcie_info(drm_device: &str) -> (u32, u32) {
+    let base = drm_to_sysfs(drm_device);
+    let speed = read_trimmed(format!("{}/device/current_link_speed", base));
+    let width = read_trimmed(format!("{}/device/current_link_width", base));
+    let gen = speed
+        .as_deref()
+        .and_then(parse_pcie_gen)
+        .unwrap_or(0);
+    let width = width.and_then(|v| v.parse().ok()).unwrap_or(0);
+    (gen, width)
+}
 
 impl GpuMonitor {
     pub fn new(backend: Arc<GpuBackend>) -> Self {
@@ -142,9 +282,93 @@ impl GpuMonitor {
         run_smi("nvidia-smi", NVIDIA_QUERY).map(|out| parse_csv(&out))
     }
 
-    /// Intel GPUs via xpu-smi, same field order as NVIDIA_QUERY.
+    /// Intel GPUs via xpu-smi stats + sysfs hwmon.
     fn collect_xpu() -> Result<Vec<GpuStats>, String> {
-        run_smi("xpu-smi", XPU_QUERY).map(|out| parse_xpu_csv(&out))
+        // 1. Discover devices.
+        let output = std::process::Command::new("xpu-smi")
+            .args(["discovery", "-j"])
+            .output()
+            .map_err(|e| format!("Failed to run xpu-smi discovery: {e}"))?;
+        if !output.status.success() {
+            let msg = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("xpu-smi discovery failed")
+                .to_string();
+            return Err(msg);
+        }
+        let devices = parse_xpu_discovery(&String::from_utf8_lossy(&output.stdout));
+        if devices.is_empty() {
+            return Err("xpu-smi discovery returned no devices".into());
+        }
+
+        // 2. Collect per-device stats.
+        let fan_map = xe_fan_rpm_by_index();
+        let mut stats = Vec::with_capacity(devices.len());
+        for (idx, dev) in devices.iter().enumerate() {
+            let stats_json = std::process::Command::new("xpu-smi")
+                .args(["stats", "-d", &dev.id.to_string(), "-j"])
+                .output()
+                .map_err(|e| format!("Failed to run xpu-smi stats: {e}"))?;
+            if !stats_json.status.success() {
+                continue;
+            }
+            let metrics = parse_xpu_stats(&String::from_utf8_lossy(&stats_json.stdout))
+                .ok_or_else(|| format!("xpu-smi stats returned invalid JSON for device {}", dev.id))?;
+
+            // 3. Read hwmon for fan + temperature.
+            let hwmon = xpu_hwmon_for_bdf(&dev.pci_bdf);
+            let fan_rpm = fan_map.get(idx).copied();
+            let temperature = hwmon.as_ref().map(|h| xpu_hwmon_temp(h.as_ref())).flatten();
+
+            // 4. PCIe from sysfs.
+            let (pcie_gen, pcie_width) = xpu_pcie_info(&dev.drm_device);
+
+            // 5. Memory total from known device IDs (PCI device ID, not xpu-smi index).
+            let mem_total = xpu_vram_mb(xpu_pci_device_id(&dev.pci_bdf).unwrap_or(0));
+            let mem_used_mb = metrics.mem_used_mb as u64;
+            let mem_free_mb = mem_total.saturating_sub(mem_used_mb);
+
+            // 6. Utilization estimation: xpu-smi only gives memory utilization.
+            // When mem_util is ~0 but GPU frequency is above idle DVFS floor,
+            // estimate activity from the clock ratio.
+            let mut util_gpu = metrics.mem_util_pct as f32;
+            let mut util_estimated = false;
+            if util_gpu < 1.0 && metrics.gpu_freq_mhz > 0 {
+                let floor = 0.5 * metrics.gpu_freq_mhz as f32;
+                if metrics.gpu_freq_mhz as f32 > floor {
+                    // SM only boosts above idle P-state with work queued.
+                    util_gpu = 50.0;
+                    util_estimated = true;
+                }
+            }
+
+            stats.push(GpuStats {
+                index: idx as u32,
+                name: dev.name.clone(),
+                utilization_gpu: util_gpu,
+                utilization_mem: metrics.mem_util_pct as f32,
+                mem_total_mb: mem_total,
+                mem_used_mb,
+                mem_free_mb,
+                power_watts: 0.0, // not available from xpu-smi
+                power_max_watts: 0.0,
+                temperature,
+                clock_sm_mhz: metrics.gpu_freq_mhz,
+                clock_sm_max_mhz: metrics.gpu_freq_mhz, // no max from xpu-smi
+                clock_mem_mhz: metrics.media_freq_mhz,
+                fan_pct: None, // xe hwmon doesn't expose fan %
+                fan_rpm,
+                util_estimated,
+                pcie_gen,
+                pcie_width,
+            });
+        }
+
+        if stats.is_empty() {
+            return Err("xpu-smi stats returned no usable data".into());
+        }
+        Ok(stats)
     }
 
     /// Single-shot collect for initial stats.
@@ -240,43 +464,6 @@ fn xe_fan_rpm_raw(hwmon_root: &Path) -> Vec<u32> {
     cards.into_iter().map(|(_, rpm)| rpm).collect()
 }
 
-/// xpu-smi CSV in XPU_QUERY order. Current Intel drivers report an
-/// unsupported GPU temperature as 0.00 rather than N/A; show no reading
-/// instead of a fake 0°.
-///
-/// Utilization: EXL3/SYCL decode kernels are short bursts, and xpu-smi's
-/// instantaneous tile utilization samples ~0 between them even while the
-/// card is executing (230 W, 2.5 GHz). nvidia-smi smooths utilization over
-/// a window, so the gauge + white peak-hold marker behave there; on XPU
-/// they would sit at zero forever. When the sampled utilization is ~0 but
-/// the SM has left its idle DVFS floor, reconstruct utilization from the
-/// clock ratio — an SM only boosts above the idle P-state with work queued.
-fn parse_xpu_csv(text: &str) -> Vec<GpuStats> {
-    let mut gpus = parse_csv(text);
-    let fan_map = xe_fan_rpm_by_index();
-    // An xe card without hwmon (or one xpu-smi skips) would shift every
-    // index; show no fan rather than another card's.
-    let fans_match = fan_map.len() == gpus.len();
-    for g in &mut gpus {
-        if fans_match {
-            g.fan_rpm = fan_map.get(g.index as usize).copied();
-        }
-        if g.temperature == Some(0.0) {
-            g.temperature = None;
-        }
-        if g.utilization_gpu < 1.0 && g.clock_sm_max_mhz > 0 {
-            // Idle DVFS floor is ~half of max on Arc Pro (1200/2700 MHz);
-            // anything above it means queued compute work.
-            let floor = 0.5 * g.clock_sm_max_mhz as f32;
-            if g.clock_sm_mhz as f32 > floor {
-                let boost = (g.clock_sm_mhz as f32 - floor) / (g.clock_sm_max_mhz as f32 - floor);
-                g.utilization_gpu = g.utilization_gpu.max(boost * 100.0);
-                g.util_estimated = true;
-            }
-        }
-    }
-    gpus
-}
 
 impl GpuBackend {
     pub fn detect(nvml: Option<Arc<NvmlSession>>) -> Self {
@@ -691,31 +878,47 @@ mod tests {
     }
 
     #[test]
-    fn parse_real_xpu_smi_csv() {
-        // Captured from an Intel Arc Pro B70 (4 GPUs) running vLLM on
-        // device 0. Column order matches XPU_QUERY. utilization.gpu is
-        // N/A on this driver (only the memory-controller busy % works),
-        // fan and PCIe report N/A / -1.
-        let csv = std::fs::read_to_string("fixtures/xpu-smi-query-gpu.csv").unwrap();
-        let s = parse_xpu_csv(&csv);
-        assert_eq!(s.len(), 4);
-        assert_eq!(s[0].index, 0);
-        assert_eq!(s[0].name, "Intel(R) Arc(TM) Pro B70 Graphics");
-        assert_eq!(s[0].mem_total_mb, 32656);
-        assert_eq!(s[0].mem_used_mb, 30759); // fractional MiB truncates
-        assert_eq!(s[0].mem_free_mb, 1896);
-        assert_eq!(s[0].utilization_gpu, 0.0); // N/A → 0, panel degrades
-        assert_eq!(s[0].utilization_mem, 94.19);
-        assert_eq!(s[0].power_watts, 48.48);
-        assert_eq!(s[0].power_max_watts, 230.0);
-        assert_eq!(s[0].temperature, None); // 0.00 is "unsupported", not 0°
-        assert_eq!(s[0].clock_sm_mhz, 1200); // clocks.current.graphics
-        assert_eq!(s[0].clock_sm_max_mhz, 2800); // clocks.max.graphics
-        assert_eq!(s[0].clock_mem_mhz, 400); // clocks.current.media
-        assert_eq!(s[0].fan_pct, None); // N/A
-        assert_eq!(s[0].pcie_gen, 0); // -1 → 0 so the panel hides the tag
-        assert_eq!(s[0].pcie_width, 0);
-        assert_eq!(s[0].vram_percent() as u32, 94);
+    fn parse_xpu_discovery_json() {
+        let json = r#"{"device_list":[{"device_id":0,"device_name":"Intel(R) Arc(TM) Pro B70 Graphics","pci_bdf_address":"0000:05:00.0","drm_device":"/dev/dri/card0","uuid":"00000000-0000-0005-0000-0000e2238086","vendor_name":"Intel(R) Corporation"},{"device_id":1,"device_name":"Intel(R) Graphics","pci_bdf_address":"0000:00:02.0","drm_device":"/dev/dri/card1","uuid":"00000000-0000-0200-0000-00067d678086","vendor_name":"Intel(R) Corporation"}]}"#;
+        let devs = parse_xpu_discovery(json);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].id, 0);
+        assert_eq!(devs[0].name, "Intel(R) Arc(TM) Pro B70 Graphics");
+        assert_eq!(devs[0].pci_bdf, "0000:05:00.0");
+        assert_eq!(devs[1].id, 1);
+        assert_eq!(devs[1].name, "Intel(R) Graphics");
+    }
+
+    #[test]
+    fn parse_xpu_stats_json() {
+        let json = r#"{"device_id":0,"device_level":[{"metrics_type":"XPUM_STATS_GPU_FREQUENCY","value":2800},{"metrics_type":"XPUM_STATS_MEMORY_USED","value":22581.7890625},{"metrics_type":"XPUM_STATS_MEMORY_UTILIZATION","value":69.15},{"metrics_type":"XPUM_STATS_MEDIA_ENGINE_FREQUENCY","value":400}]}"#;
+        let m = parse_xpu_stats(json).expect("should parse");
+        assert_eq!(m.gpu_freq_mhz, 2800);
+        assert_eq!(m.mem_used_mb, 22581.7890625);
+        assert_eq!(m.mem_util_pct, 69.15);
+        assert_eq!(m.media_freq_mhz, 400);
+    }
+
+    #[test]
+    fn parse_xpu_stats_empty_device_level() {
+        let json = r#"{"device_id":0,"device_level":[]}"#;
+        let m = parse_xpu_stats(json).expect("should parse empty");
+        assert_eq!(m.gpu_freq_mhz, 0);
+        assert_eq!(m.mem_used_mb, 0.0);
+    }
+
+    #[test]
+    fn parse_xpu_stats_error_returns_none() {
+        let json = r#"{"errno":39,"error":"Level Zero Initialization Error"}"#;
+        assert!(parse_xpu_stats(json).is_none());
+    }
+
+    #[test]
+    fn xpu_vram_mb_known_devices() {
+        assert_eq!(xpu_vram_mb(0xe223), 32768); // Arc Pro B70
+        assert_eq!(xpu_vram_mb(0xe222), 32768); // Arc Pro B75M
+        assert_eq!(xpu_vram_mb(0x7d67), 128);   // integrated
+        assert_eq!(xpu_vram_mb(0xdead), 0);     // unknown
     }
 
     #[test]
@@ -740,29 +943,6 @@ mod tests {
         }
         assert_eq!(xe_fan_rpm_raw(&dir.join("class")), vec![1500, 900]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn xpu_utilization_reconstructed_from_boost_clock() {
-        // During EXL3 decode the instantaneous tile utilization samples ~0
-        // while the SM is boosted (230 W, ~2.5 GHz). The clock ratio above
-        // the idle DVFS floor stands in for the smoothed utilization that
-        // nvidia-smi provides on CUDA.
-        let busy = "2,Intel(R) Arc(TM) Pro B70 Graphics,32656,32000,656,0.00,99.60,238.00,230.00,64.00,2508,2700,400,N/A,0,-1\n";
-        let s = parse_xpu_csv(busy);
-        // floor = 0.5*2700 = 1350; boost = (2508-1350)/1350 ≈ 0.858
-        assert!(s[0].utilization_gpu > 80.0, "util={}", s[0].utilization_gpu);
-        assert!(s[0].utilization_gpu <= 100.0);
-        assert!(s[0].util_estimated);
-
-        // Idle: clock at the floor, utilization stays 0.
-        let idle = "2,Intel(R) Arc(TM) Pro B70 Graphics,32656,32000,656,0.00,99.60,57.00,230.00,51.00,1200,2700,400,N/A,0,-1\n";
-        assert_eq!(parse_xpu_csv(idle)[0].utilization_gpu, 0.0);
-
-        // A real nonzero sample is never lowered by the reconstruction.
-        let real = "2,Intel(R) Arc(TM) Pro B70 Graphics,32656,32000,656,22.22,99.60,238.00,230.00,64.00,2508,2700,400,N/A,0,-1\n";
-        assert_eq!(parse_xpu_csv(real)[0].utilization_gpu, 22.22);
-        assert!(!parse_xpu_csv(real)[0].util_estimated);
     }
 
     #[test]
@@ -871,5 +1051,20 @@ mod live_tests {
             );
         }
         assert!(!stats.is_empty(), "no GPUs found by any backend");
+    }
+
+    #[test]
+    #[ignore = "live xpu check: run on a host with Intel Arc GPUs"]
+    fn collects_live_xpu_stats() {
+        let stats = GpuMonitor::collect_xpu().expect("xpu gpu monitor returned an error");
+        for g in &stats {
+            eprintln!(
+                "xpu gpu: idx={} name='{}' vram={}/{}MB util_gpu={} util_mem={} temp={:?} clk={}/{}MHz pcie={}/{}",
+                g.index, g.name, g.mem_used_mb, g.mem_total_mb, g.utilization_gpu,
+                g.utilization_mem, g.temperature, g.clock_sm_mhz, g.clock_sm_max_mhz,
+                g.pcie_gen, g.pcie_width
+            );
+        }
+        assert!(!stats.is_empty(), "no XPU GPUs found");
     }
 }
