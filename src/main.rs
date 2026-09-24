@@ -575,7 +575,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pollers: Vec<JoinHandle<()>> = Vec::new();
 
     let (gpu_backend, nvml_host, backend_name) = if args.demo {
-        (None, None, "demo")
+        (None, None, "demo".to_string())
     } else {
         let nvml = if args.no_nvml {
             None
@@ -583,10 +583,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nvml::NvmlSession::new()
         };
         let backend = Arc::new(GpuBackend::detect(nvml));
-        let nvml_host = match backend.as_ref() {
-            GpuBackend::Nvml(session) => Some(session.clone()),
-            _ => None,
-        };
+        let nvml_host = backend.nvml_session();
         let name = backend.name();
         (Some(backend), nvml_host, name)
     };
@@ -1011,7 +1008,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             detected: cur.map(|v| v.detected),
             gpus: &latest_gpu,
             gpu_error: gpu_error.as_deref(),
-            gpu_backend: Some(backend_name),
+            gpu_backend: Some(&backend_name),
             fade: cur.map(|v| v.fade).unwrap_or(&empty_fade),
             perf: cur.map(|v| v.perf).unwrap_or(&empty_perf),
             live: cur.map(|v| v.live).unwrap_or(&empty_live),

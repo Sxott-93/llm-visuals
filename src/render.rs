@@ -66,7 +66,7 @@ pub struct Dashboard<'a> {
     /// Real routing from the patched server, when available.
     pub experts: Option<&'a ExpertStats>,
     /// GPU telemetry backend: "nvml", "smi", "xpu", "amd", or "demo".
-    pub gpu_backend: Option<&'a str>,
+    pub gpu_backend: Option<&'a String>,
     /// The settings screen, drawn over the view while it is open.
     pub settings: Option<&'a SettingsForm>,
     /// The log viewer (`l`): what was read from the database, or why not.

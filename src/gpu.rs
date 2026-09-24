@@ -90,11 +90,17 @@ pub struct GpuMonitor {
     backend: Arc<GpuBackend>,
 }
 
-pub enum GpuBackend {
+/// A single GPU telemetry backend.
+pub enum GpuBackendKind {
     Nvml(Arc<NvmlSession>),
     NvidiaSmi,
     Xpu,
     Amd(Vec<AmdDevice>),
+}
+
+/// A collection of GPU backends, queried in order.
+pub struct GpuBackend {
+    kinds: Vec<GpuBackendKind>,
 }
 
 pub struct AmdDevice {
@@ -466,43 +472,126 @@ fn xe_fan_rpm_raw(hwmon_root: &Path) -> Vec<u32> {
 
 
 impl GpuBackend {
+    /// Detect all available GPU backends and return them in priority order.
     pub fn detect(nvml: Option<Arc<NvmlSession>>) -> Self {
+        let mut kinds: Vec<GpuBackendKind> = Vec::new();
+
+        // NVML (highest priority — fastest and most data-rich).
         if let Some(session) = nvml {
             if session.collect_stats().is_ok_and(|gpus| !gpus.is_empty()) {
-                return Self::Nvml(session);
+                kinds.push(GpuBackendKind::Nvml(session));
             }
         }
+
+        // nvidia-smi CLI fallback.
         if GpuMonitor::collect_nvidia().is_ok_and(|gpus| !gpus.is_empty()) {
-            Self::NvidiaSmi
-        } else if GpuMonitor::collect_xpu().is_ok_and(|gpus| !gpus.is_empty()) {
-            Self::Xpu
-        } else {
-            let devices = amd_devices();
-            if devices.is_empty() {
-                // Preserve nvidia-smi's useful error when no backend exists.
-                Self::NvidiaSmi
-            } else {
-                Self::Amd(devices)
+            kinds.push(GpuBackendKind::NvidiaSmi);
+        }
+
+        // Intel XPU.
+        if GpuMonitor::collect_xpu().is_ok_and(|gpus| !gpus.is_empty()) {
+            kinds.push(GpuBackendKind::Xpu);
+        }
+
+        // AMD.
+        let devices = amd_devices();
+        if !devices.is_empty() {
+            kinds.push(GpuBackendKind::Amd(devices));
+        }
+
+        if kinds.is_empty() {
+            // Preserve nvidia-smi's useful error when no backend exists.
+            kinds.push(GpuBackendKind::NvidiaSmi);
+        }
+
+        Self { kinds }
+    }
+
+    /// Return a combined name like "nvml+xpu" or "nvml".
+    pub fn name(&self) -> String {
+        self.kinds
+            .iter()
+            .map(|k| match k {
+                GpuBackendKind::Nvml(_) => "nvml",
+                GpuBackendKind::NvidiaSmi => "smi",
+                GpuBackendKind::Xpu => "xpu",
+                GpuBackendKind::Amd(_) => "amd",
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    /// Collect stats from all backends, merging results with unique indices.
+    pub fn collect(&self) -> Result<Vec<GpuStats>, String> {
+        let mut all_stats: Vec<GpuStats> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for kind in &self.kinds {
+            match kind {
+                GpuBackendKind::Nvml(session) => {
+                    match session.collect_stats() {
+                        Ok(mut stats) => {
+                            // Re-index to avoid collisions with other backends.
+                            for (i, s) in stats.iter_mut().enumerate() {
+                                s.index = all_stats.len() as u32 + i as u32;
+                            }
+                            all_stats.append(&mut stats);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                GpuBackendKind::NvidiaSmi => {
+                    match GpuMonitor::collect_nvidia() {
+                        Ok(mut stats) => {
+                            for (i, s) in stats.iter_mut().enumerate() {
+                                s.index = all_stats.len() as u32 + i as u32;
+                            }
+                            all_stats.append(&mut stats);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                GpuBackendKind::Xpu => {
+                    match GpuMonitor::collect_xpu() {
+                        Ok(mut stats) => {
+                            for (i, s) in stats.iter_mut().enumerate() {
+                                s.index = all_stats.len() as u32 + i as u32;
+                            }
+                            all_stats.append(&mut stats);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                GpuBackendKind::Amd(devices) => {
+                    match collect_amd(devices) {
+                        Ok(mut stats) => {
+                            for (i, s) in stats.iter_mut().enumerate() {
+                                s.index = all_stats.len() as u32 + i as u32;
+                            }
+                            all_stats.append(&mut stats);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
             }
         }
-    }
 
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Nvml(_) => "nvml",
-            Self::NvidiaSmi => "smi",
-            Self::Xpu => "xpu",
-            Self::Amd(_) => "amd",
+        if all_stats.is_empty() && !errors.is_empty() {
+            Err(errors.join(", "))
+        } else {
+            Ok(all_stats)
         }
     }
 
-    pub fn collect(&self) -> Result<Vec<GpuStats>, String> {
-        match self {
-            Self::Nvml(session) => session.collect_stats(),
-            Self::NvidiaSmi => GpuMonitor::collect_nvidia(),
-            Self::Xpu => GpuMonitor::collect_xpu(),
-            Self::Amd(devices) => collect_amd(devices),
-        }
+    /// Get the NVML session if present.
+    pub fn nvml_session(&self) -> Option<Arc<NvmlSession>> {
+        self.kinds.iter().find_map(|k| {
+            if let GpuBackendKind::Nvml(session) = k {
+                Some(session.clone())
+            } else {
+                None
+            }
+        })
     }
 }
 
