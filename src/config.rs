@@ -113,6 +113,11 @@ pub struct Args {
     #[arg(long, default_value = "all")]
     pub gpu: String,
 
+    /// Exclude integrated / non-PCIe GPUs from the display (default: on;
+    /// pass --no-integrated=false to show them)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = true)]
+    pub no_integrated: bool,
+
     /// Force nvidia-smi CLI fallback instead of native in-process NVML driver telemetry
     #[arg(long)]
     pub no_nvml: bool,
@@ -462,6 +467,19 @@ mod tests {
         // (`settings::launch`); the flag still answers behind them.
         let err = Args::try_parse_from(["llm-visuals", "--theme=neon", "-v"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn no_integrated_defaults_on_and_takes_an_optional_value() {
+        // Default: integrated GPUs are excluded.
+        let a = Args::try_parse_from(["llm-visuals"]).unwrap();
+        assert!(a.no_integrated);
+        // Bare flag: still on.
+        let a = Args::try_parse_from(["llm-visuals", "--no-integrated"]).unwrap();
+        assert!(a.no_integrated);
+        // Explicit opt-out.
+        let a = Args::try_parse_from(["llm-visuals", "--no-integrated=false"]).unwrap();
+        assert!(!a.no_integrated);
     }
 
     #[test]

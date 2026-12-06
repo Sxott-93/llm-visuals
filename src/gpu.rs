@@ -344,13 +344,27 @@ impl GpuMonitor {
 
     /// Run the monitor loop, sending updated stats to the channel.
     /// `filter` empty means all GPUs; otherwise only matching `index` values.
-    pub async fn run(self, tx: tokio::sync::mpsc::Sender<GpuSample>, filter: Vec<usize>) {
+    /// `no_integrated` drops cards with no PCIe link (shared-memory iGPUs).
+    pub async fn run(
+        self,
+        tx: tokio::sync::mpsc::Sender<GpuSample>,
+        filter: Vec<usize>,
+        no_integrated: bool,
+    ) {
         let mut interval = time::interval(self.interval);
         loop {
             interval.tick().await;
             let backend = Arc::clone(&self.backend);
             let sample = match tokio::task::spawn_blocking(move || backend.collect()).await {
-                Ok(Ok(stats)) => Ok(filter_gpus(stats, &filter)),
+                Ok(Ok(stats)) => {
+                    let stats = filter_gpus(stats, &filter);
+                    let stats = if no_integrated {
+                        filter_integrated(stats)
+                    } else {
+                        stats
+                    };
+                    Ok(stats)
+                }
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(format!("GPU telemetry task failed: {e}")),
             };
@@ -409,13 +423,15 @@ impl GpuMonitor {
         }
     }
 
-    /// Parse `xpu-smi discovery` output into an index → name map.
-    /// xpu-smi --query-gpu returns "N/A" for the name field on some cards
-    /// (Arc B70 class); discovery lists the real names.
-    fn xpu_gpu_names() -> HashMap<u32, String> {
+    /// Parse `xpu-smi discovery` output into an index → name map and an
+    /// index → PCI BDF map. xpu-smi --query-gpu returns "N/A" for the name
+    /// field on some cards (Arc B70 class); discovery lists the real names.
+    /// The BDF feeds the sysfs PCIe link readings.
+    fn xpu_gpu_discovery() -> (HashMap<u32, String>, HashMap<u32, String>) {
         let mut map: HashMap<u32, String> = HashMap::new();
+        let mut bdfs: HashMap<u32, String> = HashMap::new();
         // First, get the list of valid indices from --query-gpu.
-        let Ok(out) = run_smi("xpu-smi", "--query-gpu=index") else { return map; };
+        let Ok(out) = run_smi("xpu-smi", "--query-gpu=index") else { return (map, bdfs); };
         for line in out.lines() {
             let line = line.trim();
             if line.is_empty() { continue; }
@@ -431,7 +447,7 @@ impl GpuMonitor {
         let output = std::process::Command::new("xpu-smi")
             .args(["discovery"])
             .output();
-        let Ok(out2) = output else { return map; };
+        let Ok(out2) = output else { return (map, bdfs); };
         let table = String::from_utf8_lossy(&out2.stdout);
         let mut current_idx: Option<u32> = None;
         for line in table.lines() {
@@ -462,8 +478,17 @@ impl GpuMonitor {
                     }
                 }
             }
+            // "PCI BDF Address: <bdf>" gives the device's PCI slot.
+            if let Some(bdf) = line.strip_prefix("PCI BDF Address:") {
+                if let Some(idx) = current_idx {
+                    let bdf = bdf.trim();
+                    if !bdf.is_empty() {
+                        bdfs.insert(idx, bdf.to_string());
+                    }
+                }
+            }
         }
-        map
+        (map, bdfs)
     }
 
     // ---------- Intel xe sysfs helpers ----------
@@ -666,7 +691,7 @@ impl GpuMonitor {
 
         run_smi("xpu-smi", XPU_QUERY).map(|out| {
             let mut stats = parse_xpu_csv(&out);
-            let names = Self::xpu_gpu_names();
+            let (names, bdfs) = Self::xpu_gpu_discovery();
             let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
 
             for g in &mut stats {
@@ -699,6 +724,22 @@ impl GpuMonitor {
                     if let Some(pw) = Self::xe_power_watts(g.index, &prev, now) {
                         if pw > 0.5 {
                             g.power_watts = pw; // already in W
+                        }
+                    }
+                }
+                // 5. Patch PCIe link from sysfs. xpu-smi reports -1 for
+                // both PCIe fields on Xe hardware; parsed as 0, that would
+                // misclassify the card as integrated.
+                if let Some(bdf) = bdfs.get(&g.index) {
+                    let dev = Path::new("/sys/bus/pci/devices").join(bdf);
+                    if let Ok(s) = std::fs::read_to_string(dev.join("current_link_speed")) {
+                        if let Some(gen) = parse_pcie_gen(s.trim()) {
+                            g.pcie_gen = gen;
+                        }
+                    }
+                    if let Ok(s) = std::fs::read_to_string(dev.join("current_link_width")) {
+                        if let Ok(w) = s.trim().parse::<u32>() {
+                            g.pcie_width = w;
                         }
                     }
                 }
@@ -2368,6 +2409,15 @@ pub fn filter_gpus(stats: Vec<GpuStats>, filter: &[usize]) -> Vec<GpuStats> {
     }
 }
 
+/// Exclude integrated / non-PCIe GPUs (pcie_gen=0 and pcie_width=0).
+/// These share system memory and are not compute-capable for LLM inference.
+pub fn filter_integrated(stats: Vec<GpuStats>) -> Vec<GpuStats> {
+    stats
+        .into_iter()
+        .filter(|g| g.pcie_gen > 0 || g.pcie_width > 0)
+        .collect()
+}
+
 fn next_f(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     ((*seed >> 32) as u32 as f32) / (u32::MAX as f32)
@@ -2515,6 +2565,21 @@ impl DemoGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_integrated_drops_cards_without_pcie_link() {
+        let mk = |index: u32, gen: u32, width: u32| GpuStats {
+            index,
+            pcie_gen: gen,
+            pcie_width: width,
+            ..Default::default()
+        };
+        let stats = vec![mk(0, 0, 0), mk(1, 1, 1), mk(2, 5, 16)];
+        let kept = filter_integrated(stats);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].index, 1);
+        assert_eq!(kept[1].index, 2);
+    }
 
     #[test]
     fn parse_real_nvidia_smi_line() {
@@ -3306,10 +3371,10 @@ mod live_tests {
             .expect("gpu monitor returned an error");
         for g in &stats {
             eprintln!(
-                "gpu: idx={} name='{}' vram={}/{}MB util_gpu={} util_mem={} {}W/{}W temp={:?} clk={}/{}MHz",
+                "gpu: idx={} name='{}' vram={}/{}MB util_gpu={} util_mem={} {}W/{}W temp={:?} clk={}/{}MHz pcie=Gen{}/x{}",
                 g.index, g.name, g.mem_used_mb, g.mem_total_mb, g.utilization_gpu,
                 g.utilization_mem, g.power_watts, g.power_max_watts, g.temperature,
-                g.clock_sm_mhz, g.clock_sm_max_mhz
+                g.clock_sm_mhz, g.clock_sm_max_mhz, g.pcie_gen, g.pcie_width
             );
         }
         assert!(!stats.is_empty(), "no GPUs found by any backend");
@@ -3394,13 +3459,21 @@ mod live_test_names {
     fn test_xpu_gpu_names_live() {
         // xpu-smi --list-gpus returns N/A for names on Arc B70;
         // the function uses --query-gpu + discovery to get real names.
-        let names = GpuMonitor::xpu_gpu_names();
+        let (names, bdfs) = GpuMonitor::xpu_gpu_discovery();
         for (idx, name) in &names {
-            eprintln!("G{} -> {}", idx, name);
+            eprintln!("G{} -> {} (bdf {:?})", idx, name, bdfs.get(idx));
             // Both B70 indices should have names from discovery.
             assert!(!name.is_empty(),
                 "G{} should have a name from xpu-smi discovery",
                 idx);
+            // An Arc card must expose a BDF, or the sysfs PCIe patch
+            // cannot run and the card would be misclassified as
+            // integrated by filter_integrated.
+            if name.contains("Arc") {
+                assert!(bdfs.contains_key(idx),
+                    "G{} ({}) should have a PCI BDF from discovery",
+                    idx, name);
+            }
         }
     }
 

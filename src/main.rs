@@ -1207,9 +1207,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         let host_gpu_filter = gpu_filter.clone();
         let gpu_backend_poll = Arc::clone(gpu_backend.as_ref().unwrap());
+        let no_integrated = args.no_integrated;
         tokio::spawn(async move {
             GpuMonitor::new(gpu_backend_poll)
-                .run(gpu_tx, gpu_filter)
+                .run(gpu_tx, gpu_filter, no_integrated)
                 .await;
         });
         tokio::spawn(async move {
