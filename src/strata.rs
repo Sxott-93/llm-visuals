@@ -688,6 +688,8 @@ pub fn is_server(cmdline: &str) -> bool {
 
 /// The `--engine` a Strata-family `serve/server.py` was started with:
 /// `strata` or `maya`. Newer Maya servers (the Hy4 engine) name themselves.
+/// Accepted in path form (`serve/server.py`) and module form
+/// (`python -m serve.server`).
 pub fn server_engine(cmdline: &str) -> Option<&'static str> {
     let toks: Vec<&str> = cmdline.split_whitespace().collect();
     // Basalt: `python -m serve.server --engine-bin …/basalt --config …`.
@@ -706,10 +708,10 @@ pub fn server_engine(cmdline: &str) -> Option<&'static str> {
     {
         return Some("basalt");
     }
-    if !toks
-        .iter()
-        .any(|t| Path::new(t).file_name().is_some_and(|f| f == "server.py"))
-    {
+    if !toks.iter().any(|t| {
+        *t == "serve.server"
+            || Path::new(t).file_name().is_some_and(|f| f == "server.py")
+    }) {
         return None;
     }
     toks.iter().enumerate().find_map(|(i, t)| {
@@ -1015,6 +1017,24 @@ mod tests {
         ));
         assert!(is_family("basalt"));
         // A Python server that is not Basalt's stays unrecognised.
+        assert_eq!(server_engine("python -m serve.server --port 1"), None);
+    }
+
+    #[test]
+    fn server_engine_module_form_is_recognised() {
+        // `python -m serve.server` carries no server.py path token; the
+        // module form must still count (a strata-poly host runs it).
+        assert_eq!(
+            server_engine(
+                "/home/ai/runtimes/strata-poly-qwen4/venv/bin/python -m serve.server --engine strata --config c.json --host 0.0.0.0 --port 9001"
+            ),
+            Some("strata")
+        );
+        assert_eq!(
+            server_engine("python -m serve.server --engine maya --port 8081"),
+            Some("maya")
+        );
+        // Module form without --engine stays unrecognised.
         assert_eq!(server_engine("python -m serve.server --port 1"), None);
     }
 
